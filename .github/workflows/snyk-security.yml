@@ -3,32 +3,38 @@
 # separate terms of service, privacy policy, and support
 # documentation.
 
-# A sample workflow which sets up Snyk to analyze the full Snyk platform (Snyk Open Source, Snyk Code,
-# Snyk Container and Snyk Infrastructure as Code)
-# The setup installs the Snyk CLI - for more details on the possible commands
-# check https://docs.snyk.io/snyk-cli/cli-reference
-# The results of Snyk Code are then uploaded to GitHub Security Code Scanning
+# Runs Snyk Code (SAST), Snyk Open Source (dependencies) and Snyk Container.
+# - Pull requests: report findings only, without updating the projects in Snyk.
+# - Pushes to main and the weekly run: also update the monitored projects in Snyk.
+# Snyk Code results are uploaded to GitHub Code Scanning.
 #
-# In order to use the Snyk Action you will need to have a Snyk API token.
-# More details in https://github.com/snyk/actions#getting-your-snyk-token
-# or you can signup for free at https://snyk.io/login
+# Findings do not fail the build, but scan errors do. The Snyk CLI exits with
+# 1 when it finds issues and 2 or higher when the scan itself fails, so
+# `|| [ $? -eq 1 ]` allows the first and still fails on the second.
 #
-# For more examples, including how to limit scans to only high-severity issues
-# and fail PR checks, see https://github.com/snyk/actions/
+# Requires a SNYK_TOKEN repository secret:
+# https://github.com/snyk/actions#getting-your-snyk-token
 
 name: Snyk Security
 
 on:
   push:
-    branches: ["main" ]
+    branches: ["main"]
   pull_request:
     branches: ["main"]
+  schedule:
+    - cron: "30 3 * * 5"
 
 permissions:
   contents: read
 
 jobs:
   snyk:
+    # Fork and Dependabot pull requests cannot read SNYK_TOKEN, so skip them.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]')
     env:
       SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
     permissions:
@@ -37,49 +43,40 @@ jobs:
       actions: read # only required for a private repository by github/codeql-action/upload-sarif to get the Action run status
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      # Snyk Open Source needs the dependencies installed to resolve them.
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
           cache: pip
           cache-dependency-path: unifi-mcp-server/requirements.txt
       - name: Install Python dependencies
         run: python -m pip install --disable-pip-version-check -r unifi-mcp-server/requirements.txt
-      - name: Set up Snyk CLI to check for security issues
-        # Snyk can be used to break the build when it detects security issues.
-        # In this case we want to upload the SAST issues to GitHub Code Scanning
-        uses: snyk/actions/setup@806182742461562b67788a64410098c9d9b96adb
 
-        # For Snyk Open Source you must first set up the development environment for your application's dependencies
-        # For example for Node
-        #- uses: actions/setup-node@v4
-        #  with:
-        #    node-version: 20
+      - name: Set up Snyk CLI
+        uses: snyk/actions/setup@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
 
-        # Runs Snyk Code (SAST) analysis and uploads result into GitHub.
-        # Use || true to not fail the pipeline
       - name: Snyk Code test
-        run: snyk code test --sarif > snyk-code.sarif || true
-
-        # Runs Snyk Open Source (SCA) analysis and uploads result to Snyk.
-      - name: Snyk Open Source monitor
-        run: snyk monitor --all-projects
-
-        # Runs Snyk Infrastructure as Code (IaC) analysis and uploads result to Snyk.
-        # Use || true to not fail the pipeline.
-      - name: Snyk IaC test and report
-        run: snyk iac test --report || true
-
-        # Build the docker image for testing
-      - name: Build a Docker image
-        run: docker build -t your/image-to-test -f unifi-mcp-server/Dockerfile unifi-mcp-server
-        # Runs Snyk Container (Container and SCA) analysis and uploads result to Snyk.
-      - name: Snyk Container monitor
-        run: snyk container monitor your/image-to-test --file=unifi-mcp-server/Dockerfile
-
-        # Push the Snyk Code results into GitHub Code Scanning tab
-      - name: Upload result to GitHub Code Scanning
-        uses: github/codeql-action/upload-sarif@v3
+        run: snyk code test --sarif > snyk-code.sarif || [ $? -eq 1 ]
+      - name: Upload Snyk Code results to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@v4
         with:
           sarif_file: snyk-code.sarif
+
+      - name: Snyk Open Source test
+        if: github.event_name == 'pull_request'
+        run: snyk test --all-projects || [ $? -eq 1 ]
+      - name: Snyk Open Source monitor
+        if: github.event_name != 'pull_request'
+        run: snyk monitor --all-projects
+
+      - name: Build Docker image
+        run: docker build -t unifi-mcp-server -f unifi-mcp-server/Dockerfile unifi-mcp-server
+      - name: Snyk Container test
+        if: github.event_name == 'pull_request'
+        run: snyk container test unifi-mcp-server --file=unifi-mcp-server/Dockerfile || [ $? -eq 1 ]
+      - name: Snyk Container monitor
+        if: github.event_name != 'pull_request'
+        run: snyk container monitor unifi-mcp-server --file=unifi-mcp-server/Dockerfile
